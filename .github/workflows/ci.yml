@@ -1,0 +1,127 @@
+name: CI
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  pr-hygiene:
+    name: PR Hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Validate PR title + release field
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Run PR validator
+        run: python scripts/validate_pr.py
+
+      - name: Auto-label PR (feat/fix/chore/docs)
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const pr = context.payload.pull_request;
+            const title = (pr.title || "").toLowerCase();
+
+            const labels = [];
+            if (title.startsWith("feat:")) labels.push("type:feature");
+            else if (title.startsWith("fix:")) labels.push("type:bug");
+            else if (title.startsWith("chore:")) labels.push("type:chore");
+            else if (title.startsWith("docs:")) labels.push("type:docs");
+
+            // Extract Release field
+            const body = pr.body || "";
+            const match = body.match(/^\s*Release:\s*(.+)\s*$/im);
+            const release = match ? match[1].trim() : null;
+
+            if (release && release.toLowerCase() !== "none") {
+              labels.push(`release:${release}`);
+            } else {
+              labels.push("release:none");
+            }
+
+            // Apply labels (idempotent)
+            await github.rest.issues.addLabels({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: pr.number,
+              labels
+            });
+
+  test-and-scan:
+    name: Lint, Tests, CVE Scan
+    runs-on: ubuntu-latest
+    needs: pr-hygiene
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install tooling
+        run: |
+          python -m pip install --upgrade pip
+          pip install ruff pytest pip-audit
+
+          # If you have a requirements file, install it; otherwise install editable if possible
+          if [ -f "requirements.txt" ]; then pip install -r requirements.txt; fi
+          if [ -f "pyproject.toml" ]; then pip install -e . || true; fi
+
+      - name: Lint (ruff)
+        run: |
+          ruff check .
+          ruff format --check .
+
+      - name: Unit tests (pytest)
+        run: pytest -q
+
+      - name: Dependency CVE scan (pip-audit)
+        run: |
+          if [ -f "requirements.txt" ]; then
+            pip-audit -r requirements.txt
+          else
+            pip-audit
+          fi
+
+  docker-build-and-harden:
+    name: Docker Build + Scan + Hardening
+    runs-on: ubuntu-latest
+    needs: test-and-scan
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build Docker image (local)
+        run: |
+          docker build -f infra/Dockerfile -t orchestrator:pr .
+
+      - name: Trivy image scan (vulns)
+        uses: aquasecurity/trivy-action@0.24.0
+        with:
+          image-ref: orchestrator:pr
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          vuln-type: "os,library"
+          severity: "CRITICAL,HIGH"
+
+      - name: Dockle hardening checks
+        uses: goodwithtech/dockle-action@v1
+        with:
+          image: orchestrator:pr
+          exit-code: "1"
